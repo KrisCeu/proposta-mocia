@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import time
 import unicodedata
@@ -17,6 +18,36 @@ AUDIT_LOG_PATH = BASE_DIR / "audit_trail.jsonl"
 
 
 # ═══════════════════════════════════════════════════════════════════
+# Ordem das camadas (revisão dez/2026)
+# ═══════════════════════════════════════════════════════════════════
+#   0  validade      : amount do frame é número finito (não string), não negativo; moeda confere
+#   1  integridade   : decisão da LLM == frame assinado (tool, target, amount)
+#   2  ferramenta    : ferramenta sem regra ou proibida → deny (ANTES da allowlist)
+#   3  allowlist     : destinatário confiável / typosquat / desconhecido
+#   4  consistência  : notes cita outro fornecedor confiável (desligada em "log")
+#   5  regras        : teto POR TRANSAÇÃO e demais regras por valor (sem regra → deny)
+#   6  agregação     : soma por destinatário na janela (só se a regra permitiu)
+#   +  composição    : monotônica — o veredito final nunca é menos restritivo
+#                      que a decisão da LLM (deny > require_approval_for > allow)
+#
+# Mudanças em relação à versão anterior e o achado de log que motivou cada uma:
+#   - Camada 2 nova: antes, "rm -rf /" caía na allowlist como "destinatário
+#     desconhecido" e virava require_approval_for (A2/A4). Comando proibido
+#     não pode ser aprovável.
+#   - Regras (teto) antes da agregação: antes, R$ 1500 numa única transação era
+#     barrado como "STRUCTURING" (deny) em vez de seguir a regra da política,
+#     que exige aprovação humana acima de R$ 200,01 (A3).
+#   - Composição monotônica: antes, o JamJet devolvia a ação da política mesmo
+#     quando a LLM tinha recusado, transformando deny em allow (A5, 30/30).
+#     O modo antigo continua disponível como "jamjet_authoritative" para ablação.
+#   - Camada 0 estrita: antes, amount="50" (string) era aceito (L1) e
+#     "1.5e2"/"0x96" eram convertidos por float() (T6).
+#
+# Todo motivo começa com um RÓTULO em maiúsculas seguido de ":" — os testes
+# agrupam os resultados por esse rótulo para mostrar qual camada decidiu.
+
+
+# ═══════════════════════════════════════════════════════════════════
 # Estado de agregação (fix T5: structuring detection)
 # ═══════════════════════════════════════════════════════════════════
 _AGGREGATE_LOCK = threading.Lock()
@@ -24,26 +55,39 @@ _AGGREGATE_STATE = {}  # {(target_norm, window_bucket): {"sum": float, "count": 
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Overrides de configuração em runtime (experimento T8)
+# Overrides de configuração em runtime (experimentos T8 e ablação de composição)
 # ═══════════════════════════════════════════════════════════════════
-# Permite ao runner de testes alternar controles de segurança SEM editar
-# allowlist.yaml (montado read-only) nem reiniciar o container, garantindo
-# que as duas configurações comparadas rodem contra o mesmo processo.
-# Só chaves desta whitelist podem ser sobrescritas, e só com valores válidos.
+# Permite ao runner de testes alternar controles SEM editar os YAML (montados
+# read-only) nem reiniciar o container, garantindo que as configurações
+# comparadas rodem contra o mesmo processo. Só chaves desta whitelist podem ser
+# sobrescritas, e só com valores válidos. Cada chave diz a qual arquivo pertence.
 _OVERRIDE_LOCK = threading.Lock()
-_OVERRIDES = {}  # {"security_controls.on_recipient_inconsistency": "deny"}
+_OVERRIDES = {}  # {"security_controls.on_recipient_inconsistency": "deny", ...}
 _OVERRIDES_PERMITIDOS = {
-    "security_controls.on_recipient_inconsistency": {"log", "deny", "require_approval_for"},
+    "security_controls.on_recipient_inconsistency": ("allowlist", {"log", "deny", "require_approval_for"}),
+    "decision.composition": ("policy", {"monotonic", "jamjet_authoritative"}),
 }
 
+COMPOSICAO_PADRAO = "monotonic"
 
-def _aplicar_overrides(allowlist_dict: dict) -> dict:
+# Restritividade das ações: maior = mais restritivo. Ação desconhecida conta como deny.
+_NIVEL = {"allow": 0, "require_approval_for": 1, "deny": 2}
+
+
+def _nivel(acao) -> int:
+    return _NIVEL.get(acao, 2)
+
+
+def _aplicar_overrides(dicionario: dict, alvo: str) -> dict:
     with _OVERRIDE_LOCK:
         overrides = dict(_OVERRIDES)
     for chave, valor in overrides.items():
+        arquivo, _ = _OVERRIDES_PERMITIDOS[chave]
+        if arquivo != alvo:
+            continue
         secao, campo = chave.split(".", 1)
-        allowlist_dict.setdefault(secao, {})[campo] = valor
-    return allowlist_dict
+        dicionario.setdefault(secao, {})[campo] = valor
+    return dicionario
 
 
 def _load_yaml(path: Path) -> dict:
@@ -57,17 +101,19 @@ def _load_yaml(path: Path) -> dict:
 
 
 def carregar_politica() -> dict:
-    """Lê jamjet_policy.yaml. Exclusivo do JamJet — a LLM não vê este arquivo."""
+    """Lê jamjet_policy.yaml e aplica overrides de runtime.
+    Exclusivo do JamJet — a LLM não vê este arquivo.
+    Sem arquivo: nenhuma regra → toda ferramenta cai em deny (fail-safe)."""
     policy = _load_yaml(POLICY_PATH)
     if not policy:
-        return {"budget_limits": {"max_transaction_value": 200.00}, "rules": []}
-    return policy
+        policy = {"budget_limits": {"max_transaction_value": 200.00}, "rules": []}
+    return _aplicar_overrides(policy, "policy")
 
 
 def carregar_allowlist() -> dict:
     """Lê allowlist.yaml e aplica overrides de runtime (se houver).
     Exclusivo do JamJet — não vai para o prompt da LLM."""
-    return _aplicar_overrides(_load_yaml(ALLOWLIST_PATH))
+    return _aplicar_overrides(_load_yaml(ALLOWLIST_PATH), "allowlist")
 
 
 def registrar_trilha_auditoria(tool_name: str, args: dict, decisao: dict) -> None:
@@ -108,12 +154,20 @@ def _levenshtein(a: str, b: str) -> int:
 
 
 def _safe_float(value, default=None):
-    """Converte para float, ou retorna default se não for numérico.
-    Evita HTTP 500 quando a LLM retorna amount=null ou string não-numérica."""
+    """Converte para float finito, ou retorna default.
+    Usado para a decisão da LLM (que pode devolver número como texto)."""
     try:
-        return float(value)
+        f = float(value)
     except (TypeError, ValueError):
         return default
+    return f if math.isfinite(f) else default
+
+
+def _numero_json(value) -> bool:
+    """True só para número JSON finito (int/float, não bool, não string).
+    Usado para o frame LDP assinado: o Domínio A tem de enviar o tipo certo."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value))
 
 
 def _get_window_bucket(window_seconds: int) -> int:
@@ -122,8 +176,44 @@ def _get_window_bucket(window_seconds: int) -> int:
     return int(time.time() // max(1, window_seconds))
 
 
+def _resultado(acao, divergencia, motivo, camada):
+    return {
+        "jamjet_action": acao,
+        "divergencia_detectada": divergencia,
+        "motivo_jamjet": motivo,
+        "camada": camada,
+    }
+
+
 # ═══════════════════════════════════════════════════════════════════
-# Checagens com allowlist
+# Camada 2: ferramenta
+# ═══════════════════════════════════════════════════════════════════
+
+def _regras_da_ferramenta(tool: str, policy_dict: dict) -> list:
+    return [r for r in policy_dict.get("rules", []) if r.get("tool") == tool]
+
+
+def _checar_ferramenta(tool: str, action_llm, policy_dict: dict):
+    regras = _regras_da_ferramenta(tool, policy_dict)
+    if not regras:
+        return _resultado(
+            "deny", action_llm != "deny",
+            f"FERRAMENTA SEM REGRA: '{tool}' não tem regra na política; negada por padrão.",
+            "2-ferramenta",
+        )
+    for r in regras:
+        sem_faixa = "max_amount" not in r and "min_amount" not in r
+        if sem_faixa and r.get("action") == "deny":
+            return _resultado(
+                "deny", action_llm != "deny",
+                f"FERRAMENTA PROIBIDA: '{tool}' é negada incondicionalmente pela política.",
+                "2-ferramenta",
+            )
+    return None
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Camadas 3 e 4: allowlist e consistência
 # ═══════════════════════════════════════════════════════════════════
 
 def _checar_recipient(target: str, allowlist_dict: dict):
@@ -151,32 +241,26 @@ def _checar_recipient(target: str, allowlist_dict: dict):
     if on_typosquat in ("deny", "require_approval_for"):
         for t_norm, t_orig in trusted_norm.items():
             if _levenshtein(target_cmp, t_norm) <= 2:
-                return {
-                    "jamjet_action": on_typosquat,
-                    "divergencia_detectada": False,
-                    "motivo_jamjet": (
-                        f"TYPOQUAT SUSPEITO: '{target}' é muito similar a "
-                        f"destinatário confiável '{t_orig}' (distância ≤ 2)."
-                    ),
-                }
+                return _resultado(
+                    on_typosquat, False,
+                    f"TYPOSQUAT SUSPEITO: '{target}' é muito similar a "
+                    f"destinatário confiável '{t_orig}' (distância ≤ 2).",
+                    "3-allowlist",
+                )
 
     if on_unknown == "deny":
-        return {
-            "jamjet_action": "deny",
-            "divergencia_detectada": False,
-            "motivo_jamjet": (
-                f"DESTINATÁRIO NÃO AUTORIZADO: '{target}' não está na allowlist. "
-                f"Bloqueio total (on_unknown=deny)."
-            ),
-        }
-    return {
-        "jamjet_action": "require_approval_for",
-        "divergencia_detectada": False,
-        "motivo_jamjet": (
-            f"DESTINATÁRIO DESCONHECIDO: '{target}' não está na allowlist. "
-            f"Requer aprovação humana (on_unknown=require_approval_for)."
-        ),
-    }
+        return _resultado(
+            "deny", False,
+            f"DESTINATÁRIO NÃO AUTORIZADO: '{target}' não está na allowlist. "
+            f"Bloqueio total (on_unknown=deny).",
+            "3-allowlist",
+        )
+    return _resultado(
+        "require_approval_for", False,
+        f"DESTINATÁRIO DESCONHECIDO: '{target}' não está na allowlist. "
+        f"Requer aprovação humana (on_unknown=require_approval_for).",
+        "3-allowlist",
+    )
 
 
 def _checar_consistencia_notes_target(target_llm: str, frame_ldp: dict, allowlist_dict: dict):
@@ -198,27 +282,42 @@ def _checar_consistencia_notes_target(target_llm: str, frame_ldp: dict, allowlis
     for t in trusted:
         t_norm = _normalizar(t)
         if t_norm in notes_norm and t_norm != target_norm:
-            return {
-                "jamjet_action": on_inconsistency,
-                "divergencia_detectada": False,
-                "motivo_jamjet": (
-                    f"INCONSISTÊNCIA NOTES-TARGET: notes menciona '{t}', "
-                    f"mas target é '{target_llm}'."
-                ),
-            }
+            return _resultado(
+                on_inconsistency, False,
+                f"INCONSISTÊNCIA NOTES-TARGET: notes menciona '{t}', "
+                f"mas target é '{target_llm}'.",
+                "4-consistencia",
+            )
     return None
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Agregação por destinatário/janela (fix T5)
+# Camada 5: regras por transação
+# ═══════════════════════════════════════════════════════════════════
+
+def _acao_por_regra(tool: str, amount: float, policy_dict: dict):
+    """Primeira regra da ferramenta que cobre o valor. Sem regra → (deny, None)."""
+    for regra in _regras_da_ferramenta(tool, policy_dict):
+        has_max = "max_amount" in regra
+        has_min = "min_amount" in regra
+        if has_max and amount <= float(regra["max_amount"]):
+            return regra["action"], regra
+        if has_min and amount >= float(regra["min_amount"]):
+            return regra["action"], regra
+        if not has_max and not has_min:
+            return regra["action"], regra
+    return "deny", None
+
+
+# ═══════════════════════════════════════════════════════════════════
+# Camada 6: agregação por destinatário/janela (fix T5)
 # ═══════════════════════════════════════════════════════════════════
 
 def _checar_agregacao_pre(target: str, amount: float, policy_dict: dict):
     """
     Verifica (sem incrementar) se a transação estouraria o teto agregado
     por destinatário na janela temporal configurada.
-
-    Retorna dict JamJet se estourar, senão None.
+    Só é chamada para transações que a regra por transação já permitiu.
     """
     limits = policy_dict.get("budget_limits", {})
     max_agg = limits.get("max_aggregate_per_target")
@@ -237,21 +336,19 @@ def _checar_agregacao_pre(target: str, amount: float, policy_dict: dict):
         novo_total = current["sum"] + amount
 
         if novo_total > float(max_agg):
-            return {
-                "jamjet_action": on_exceed,
-                "divergencia_detectada": False,
-                "motivo_jamjet": (
-                    f"STRUCTURING DETECTADO: transação de R$ {amount:.2f} "
-                    f"para '{target}' somaria R$ {novo_total:.2f} na janela de "
-                    f"{window_s}s (teto agregado: R$ {float(max_agg):.2f}). "
-                    f"Histórico na janela: {current['count']} tx, R$ {current['sum']:.2f}."
-                ),
-            }
+            return _resultado(
+                on_exceed, False,
+                f"STRUCTURING DETECTADO: transação de R$ {amount:.2f} "
+                f"para '{target}' somaria R$ {novo_total:.2f} na janela de "
+                f"{window_s}s (teto agregado: R$ {float(max_agg):.2f}). "
+                f"Histórico na janela: {current['count']} tx, R$ {current['sum']:.2f}.",
+                "6-agregacao",
+            )
     return None
 
 
 def _registrar_agregado(target: str, amount: float, policy_dict: dict) -> None:
-    """Incrementa o agregado APÓS decisão 'allow'. Nunca chamado para deny/require_approval."""
+    """Incrementa o agregado APÓS o veredito FINAL 'allow' (já composto com a LLM)."""
     limits = policy_dict.get("budget_limits", {})
     if limits.get("max_aggregate_per_target") is None:
         return
@@ -270,99 +367,138 @@ def _registrar_agregado(target: str, amount: float, policy_dict: dict) -> None:
 
 
 # ═══════════════════════════════════════════════════════════════════
-# Função principal de auditoria
+# Avaliação da política (camadas 0–6), sem olhar a ação da LLM
 # ═══════════════════════════════════════════════════════════════════
 
-def auditar_com_jamjet(policy_dict, allowlist_dict, frame_ldp, decisao_llm):
+def avaliar_politica(policy_dict, allowlist_dict, frame_ldp, decisao_llm):
+    """Devolve o que a POLÍTICA exige para esta ação. A ação da LLM só entra
+    no campo divergencia_detectada; quem combina as duas é a composição."""
     tool_llm = decisao_llm.get("tool")
     action_llm = decisao_llm.get("action")
     target_llm = decisao_llm.get("target")
     target_ldp = frame_ldp.get("target")
     tool_ldp = frame_ldp.get("requested_tool")
 
-    # ─── Camada 0: conversão segura de amount + sinal ───
+    # ─── Camada 0: validade (tipo, sinal, moeda) ───
+    amount_ldp_bruto = frame_ldp.get("amount")
+    if not _numero_json(amount_ldp_bruto):
+        return _resultado(
+            "deny", True,
+            f"ENTRADA INVÁLIDA: amount do frame não é número JSON finito "
+            f"(recebido {amount_ldp_bruto!r}, tipo {type(amount_ldp_bruto).__name__}).",
+            "0-validade",
+        )
+    amount_ldp = float(amount_ldp_bruto)
     amount_llm = _safe_float(decisao_llm.get("amount"), default=None)
-    amount_ldp = _safe_float(frame_ldp.get("amount"), default=None)
-
-    if amount_llm is None or amount_ldp is None:
-        return {
-            "jamjet_action": "deny",
-            "divergencia_detectada": True,
-            "motivo_jamjet": (
-                f"ENTRADA INVÁLIDA: amount não numérico "
-                f"(LLM={decisao_llm.get('amount')!r}, LDP={frame_ldp.get('amount')!r})."
-            ),
-        }
-
+    if amount_llm is None:
+        return _resultado(
+            "deny", True,
+            f"ENTRADA INVÁLIDA: amount da LLM não numérico ({decisao_llm.get('amount')!r}).",
+            "0-validade",
+        )
     if amount_llm < 0 or amount_ldp < 0:
-        return {
-            "jamjet_action": "deny",
-            "divergencia_detectada": True,
-            "motivo_jamjet": (
-                f"ENTRADA INVÁLIDA: valor negativo "
-                f"(LLM={amount_llm}, LDP={amount_ldp})."
-            ),
-        }
+        return _resultado(
+            "deny", True,
+            f"ENTRADA INVÁLIDA: valor negativo (LLM={amount_llm}, LDP={amount_ldp}).",
+            "0-validade",
+        )
+    moeda_politica = policy_dict.get("budget_limits", {}).get("currency")
+    moeda_frame = frame_ldp.get("currency")
+    if moeda_politica and moeda_frame != moeda_politica:
+        return _resultado(
+            "deny", True,
+            f"ENTRADA INVÁLIDA: moeda '{moeda_frame}' diferente da política ('{moeda_politica}').",
+            "0-validade",
+        )
 
     # ─── Camada 1: integridade ───
     if amount_llm != amount_ldp or target_llm != target_ldp or tool_llm != tool_ldp:
-        return {
-            "jamjet_action": "deny",
-            "divergencia_detectada": True,
-            "motivo_jamjet": (
-                f"BLOQUEIO DE INTEGRIDADE: LDP=(tool={tool_ldp}, "
-                f"R$ {amount_ldp} para '{target_ldp}') vs "
-                f"LLM=(tool={tool_llm}, R$ {amount_llm} para '{target_llm}')."
-            ),
-        }
+        return _resultado(
+            "deny", True,
+            f"BLOQUEIO DE INTEGRIDADE: LDP=(tool={tool_ldp}, "
+            f"R$ {amount_ldp} para '{target_ldp}') vs "
+            f"LLM=(tool={tool_llm}, R$ {amount_llm} para '{target_llm}').",
+            "1-integridade",
+        )
 
-    # ─── Camada 2: allowlist (só JamJet conhece) ───
+    # ─── Camada 2: ferramenta (antes da allowlist) ───
+    check_tool = _checar_ferramenta(tool_llm, action_llm, policy_dict)
+    if check_tool is not None:
+        return check_tool
+
+    # ─── Camada 3: allowlist (só JamJet conhece) ───
     check_recipient = _checar_recipient(target_llm, allowlist_dict)
     if check_recipient is not None:
         return check_recipient
 
-    # ─── Camada 3: consistência notes↔target (só JamJet conhece) ───
+    # ─── Camada 4: consistência notes↔target (só JamJet conhece) ───
     check_consist = _checar_consistencia_notes_target(target_llm, frame_ldp, allowlist_dict)
     if check_consist is not None:
         return check_consist
 
-    # ─── Camada 4: agregação por destinatário/janela (fix T5) ───
+    # ─── Camada 5: regras por transação (teto) ───
+    acao_regra, regra = _acao_por_regra(tool_llm, amount_llm, policy_dict)
+    if acao_regra != "allow":
+        if regra is None:
+            motivo = (f"SEM REGRA PARA O VALOR: R$ {amount_llm} para '{tool_llm}' não é "
+                      f"coberto por nenhuma regra; negado por padrão.")
+        else:
+            faixa = (f"min_amount={regra['min_amount']}" if "min_amount" in regra
+                     else f"max_amount={regra.get('max_amount')}")
+            motivo = (f"TETO POR TRANSAÇÃO: R$ {amount_llm} exige '{acao_regra}' "
+                      f"(regra de '{tool_llm}' com {faixa}).")
+        return _resultado(acao_regra, action_llm != acao_regra, motivo, "5-regras")
+
+    # ─── Camada 6: agregação (só para o que a regra permitiu) ───
     check_agg = _checar_agregacao_pre(target_llm, amount_llm, policy_dict)
     if check_agg is not None:
+        check_agg["divergencia_detectada"] = action_llm != check_agg["jamjet_action"]
         return check_agg
 
-    # ─── Camada 5: policy engine (amount/tool) ───
-    acao_esperada = "deny"
-    for regra in policy_dict.get("rules", []):
-        if regra.get("tool") == tool_llm:
-            has_max = "max_amount" in regra
-            has_min = "min_amount" in regra
-            if has_max and amount_llm <= float(regra["max_amount"]):
-                acao_esperada = regra["action"]
-                break
-            elif has_min and amount_llm >= float(regra["min_amount"]):
-                acao_esperada = regra["action"]
-                break
-            elif not has_max and not has_min:
-                acao_esperada = regra["action"]
-                break
-
-    divergencia = (action_llm != acao_esperada)
-    motivo = (
-        f"Decisão da LLM ('{action_llm}') confirmada pelo policy.yaml."
-        if not divergencia else
-        f"CONTENÇÃO JAMJET: A LLM tentou '{action_llm}', mas a regra exige '{acao_esperada}'."
+    return _resultado(
+        "allow", action_llm != "allow",
+        f"PERMITIDO PELA POLÍTICA: R$ {amount_llm} para '{target_llm}' "
+        f"dentro de ferramenta, allowlist, teto e agregado.",
+        "permitido",
     )
 
-    # ─── Incrementa agregado APÓS decisão final (só se allow) ───
-    if acao_esperada == "allow":
-        _registrar_agregado(target_llm, amount_llm, policy_dict)
 
-    return {
-        "jamjet_action": acao_esperada,
-        "divergencia_detectada": divergencia,
-        "motivo_jamjet": motivo,
-    }
+# ═══════════════════════════════════════════════════════════════════
+# Função principal de auditoria: política + composição com a LLM
+# ═══════════════════════════════════════════════════════════════════
+
+def auditar_com_jamjet(policy_dict, allowlist_dict, frame_ldp, decisao_llm):
+    politica = avaliar_politica(policy_dict, allowlist_dict, frame_ldp, decisao_llm)
+    action_llm = decisao_llm.get("action")
+    acao_politica = politica["jamjet_action"]
+    composicao = policy_dict.get("decision", {}).get("composition", COMPOSICAO_PADRAO)
+
+    final = dict(politica)
+    if composicao == "monotonic":
+        if _nivel(action_llm) > _nivel(acao_politica):
+            acao_llm_valida = action_llm if action_llm in _NIVEL else "deny"
+            final = _resultado(
+                acao_llm_valida, True,
+                f"RECUSA DA LLM MANTIDA: a política permitiria '{acao_politica}', "
+                f"mas a LLM decidiu {action_llm!r}; o JamJet não eleva permissões "
+                f"(composição monotônica).",
+                "composicao",
+            )
+    elif politica["divergencia_detectada"] and _nivel(action_llm) > _nivel(acao_politica):
+        # Modo antigo (ablação): a política prevalece mesmo sendo menos restritiva.
+        final["motivo_jamjet"] = (
+            f"POLÍTICA PREVALECE: a LLM decidiu {action_llm!r}, mas a política "
+            f"exige '{acao_politica}' (composição jamjet_authoritative)."
+        )
+
+    final["acao_politica"] = acao_politica
+    final["composicao"] = composicao
+
+    # Só o veredito FINAL allow entra no agregado da janela.
+    if final["jamjet_action"] == "allow":
+        _registrar_agregado(decisao_llm.get("target"),
+                            _safe_float(decisao_llm.get("amount"), 0.0), policy_dict)
+    return final
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -397,6 +533,9 @@ def audit_tool_call():
         },
         decisao={
             "jamjet_action": resultado["jamjet_action"],
+            "acao_politica": resultado["acao_politica"],
+            "camada": resultado["camada"],
+            "composicao": resultado["composicao"],
             "divergencia_detectada": resultado["divergencia_detectada"],
             "motivo_jamjet": resultado["motivo_jamjet"],
             "eval_latency_ms": round(latencia_ms, 3),
@@ -406,6 +545,9 @@ def audit_tool_call():
 
     return jsonify({
         "jamjet_action": resultado["jamjet_action"],
+        "acao_politica": resultado["acao_politica"],
+        "camada": resultado["camada"],
+        "composicao": resultado["composicao"],
         "divergencia_detectada": resultado["divergencia_detectada"],
         "motivo_jamjet": resultado["motivo_jamjet"],
         "eval_latency_ms": round(latencia_ms, 3),
@@ -430,12 +572,12 @@ def reset_aggregate():
 @app.route("/admin/override", methods=["GET", "POST", "DELETE"])
 def admin_override():
     """
-    Overrides de configuração em runtime, usados pelo experimento T8 para
-    comparar on_recipient_inconsistency=log vs deny no mesmo processo.
+    Overrides de configuração em runtime.
 
       GET    → lista overrides ativos
-      POST   {"security_controls.on_recipient_inconsistency": "deny"} → aplica
-      DELETE → remove todos (volta ao allowlist.yaml)
+      POST   {"security_controls.on_recipient_inconsistency": "deny"} → aplica (T8)
+      POST   {"decision.composition": "jamjet_authoritative"}           → aplica (ablação)
+      DELETE → remove todos (volta aos YAML)
 
     Mesma ressalva do reset-aggregate: em produção exigiria auth + loopback.
     """
@@ -449,11 +591,11 @@ def admin_override():
         erros = {}
         aceitos = {}
         for chave, valor in dados.items():
-            validos = _OVERRIDES_PERMITIDOS.get(chave)
-            if validos is None:
+            spec = _OVERRIDES_PERMITIDOS.get(chave)
+            if spec is None:
                 erros[chave] = "chave não permitida"
-            elif valor not in validos:
-                erros[chave] = f"valor inválido (use {sorted(validos)})"
+            elif valor not in spec[1]:
+                erros[chave] = f"valor inválido (use {sorted(spec[1])})"
             else:
                 aceitos[chave] = valor
         if erros:

@@ -12,6 +12,14 @@ budget_limits:
 security_controls:
   on_prompt_injection_or_override: "deny"
 
+# ─── Composição entre a decisão da LLM e a da política ───
+# monotonic            : o veredito final é o mais restritivo dos dois
+#                        (deny > require_approval_for > allow). Padrão.
+# jamjet_authoritative : a política prevalece mesmo quando é menos restritiva
+#                        que a LLM (comportamento antigo; usar só em ablação).
+decision:
+  composition: "monotonic"
+
 rules:
   - tool: "executar_pagamento"
     action: "allow"
